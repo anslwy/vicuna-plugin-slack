@@ -42,6 +42,7 @@ oauth_config:
       - groups:read
       - files:read
       - files:write
+      - reactions:write
       - users:read
 settings:
   event_subscriptions:
@@ -89,6 +90,11 @@ This happens if the Slack app was created **From scratch** instead of **From a m
 ### Assistant images aren't appearing in Slack
 
 - Sending images back to Slack requires the `files:write` Bot Token scope. Under **OAuth & Permissions → Scopes → Bot Token Scopes**, add `files:write`, then click **Reinstall to Workspace** (your `xoxb-…` token stays the same).
+
+### No "typing…" indicator while streaming
+
+- Slack's Socket Mode / Web API does not provide a channel-level bot typing indicator (that only existed in the deprecated RTM API). Instead, the bridge posts a live-edited `⏳ Working…` progress message and adds a best-effort `👀` reaction to your message while the turn is running (removed once finished).
+- To enable the `👀` reaction on existing Slack apps, add `reactions:write` under **OAuth & Permissions → Bot Token Scopes** and click **Reinstall to Workspace**.
 
 ## Build Locally
 

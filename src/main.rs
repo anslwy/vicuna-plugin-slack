@@ -215,6 +215,10 @@ struct BridgeRt {
     /// turn_id -> Slack message `ts`
     progress_ts: HashMap<String, String>,
     turns: HashMap<String, TurnProgress>,
+    /// User message timestamps with an active `eyes` reaction not yet bound to a turn_id
+    pending_reactions: Vec<String>,
+    /// turn_id -> user message timestamps with an active `eyes` reaction
+    turn_reactions: HashMap<String, Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -417,17 +421,48 @@ async fn slack_api_get(token: &str, method: &str, query: &[(&str, &str)]) -> Res
     slack_api_get_at(&api_base(), token, method, query).await
 }
 
+async fn slack_api_post_form_at(
+    base: &str,
+    token: &str,
+    method: &str,
+    form: &[(&str, &str)],
+) -> Result<Value, String> {
+    let url = format!("{}/{}", base.trim_end_matches('/'), method);
+    let resp = http()
+        .post(&url)
+        .bearer_auth(token)
+        .form(form)
+        .send()
+        .await
+        .map_err(|e| format!("slack {method}: {}", e.without_url()))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("slack {method}: HTTP {status}"));
+    }
+    let v: Value =
+        serde_json::from_str(&text).map_err(|e| format!("slack {method}: invalid JSON: {e}"))?;
+    if v.get("ok").and_then(Value::as_bool) != Some(true) {
+        let err = v
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown_error");
+        return Err(format!("slack {method}: {err}"));
+    }
+    Ok(v)
+}
+
 async fn upload_image_at(
     base: &str,
     bot_token: &str,
     channel_id: &str,
     bytes: Vec<u8>,
-    mime: &str,
+    _mime: &str,
     filename: &str,
     caption: Option<&str>,
 ) -> Result<(), String> {
     let len_str = bytes.len().to_string();
-    let step1 = slack_api_get_at(
+    let step1 = slack_api_post_form_at(
         base,
         bot_token,
         "files.getUploadURLExternal",
@@ -447,7 +482,7 @@ async fn upload_image_at(
 
     let upload_resp = http()
         .post(upload_url)
-        .header("Content-Type", mime)
+        .header("Content-Type", "application/octet-stream")
         .body(bytes)
         .send()
         .await
@@ -472,6 +507,52 @@ async fn upload_image_at(
     )
     .await?;
     Ok(())
+}
+
+pub fn format_image_upload_error(filename: &str, err: &str) -> String {
+    if err.contains("missing_scope") {
+        format!(
+            "⚠️ Couldn't upload image `{filename}`: your Slack app is missing the `files:write` Bot Token scope. Add `files:write` under OAuth & Permissions → Bot Token Scopes and click *Reinstall to Workspace*."
+        )
+    } else if err.contains("not_in_channel") {
+        format!(
+            "⚠️ Couldn't upload image `{filename}`: the bot isn't a member of this channel (`not_in_channel`). Invite the bot to the channel and try again."
+        )
+    } else {
+        format!("⚠️ Couldn't upload image `{filename}`: {err}")
+    }
+}
+
+/// Best-effort emoji reaction add (silently skips if `reactions:write` is missing).
+async fn add_reaction_at(base: &str, bot_token: &str, channel: &str, ts: &str, name: &str) -> bool {
+    let body = json!({
+        "channel": channel,
+        "timestamp": ts,
+        "name": name,
+    });
+    match slack_api_post_at(base, bot_token, "reactions.add", Some(body)).await {
+        Ok(_) => true,
+        Err(e) if e.contains("already_reacted") => true,
+        Err(_) => false,
+    }
+}
+
+async fn add_reaction(bot_token: &str, channel: &str, ts: &str, name: &str) -> bool {
+    add_reaction_at(&api_base(), bot_token, channel, ts, name).await
+}
+
+/// Best-effort emoji reaction remove.
+async fn remove_reaction_at(base: &str, bot_token: &str, channel: &str, ts: &str, name: &str) {
+    let body = json!({
+        "channel": channel,
+        "timestamp": ts,
+        "name": name,
+    });
+    let _ = slack_api_post_at(base, bot_token, "reactions.remove", Some(body)).await;
+}
+
+async fn remove_reaction(bot_token: &str, channel: &str, ts: &str, name: &str) {
+    remove_reaction_at(&api_base(), bot_token, channel, ts, name).await;
 }
 
 async fn upload_image(
@@ -1252,6 +1333,13 @@ async fn handle_turn_event(params: &Value) {
                 if let Ok(mut r) = rt().lock() {
                     let b = r.bridges.entry(sid.to_string()).or_default();
                     b.progress_ts.insert(turn_id.clone(), ts.clone());
+                    let pending = std::mem::take(&mut b.pending_reactions);
+                    if !pending.is_empty() {
+                        b.turn_reactions
+                            .entry(turn_id.clone())
+                            .or_default()
+                            .extend(pending);
+                    }
                     b.turns.insert(
                         turn_id.clone(),
                         TurnProgress {
@@ -1362,6 +1450,7 @@ async fn handle_turn_event(params: &Value) {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("Turn failed");
+            let reactions = take_turn_reactions(sid, &turn_id);
             finish_progress(sid, &turn_id);
             let marker = format!(
                 "❌ Error: {}",
@@ -1377,6 +1466,9 @@ async fn handle_turn_event(params: &Value) {
                 update_message(&cfg.bot_token, &channel_id, &ts, &marker, None).await;
                 drop(_g);
                 drop_msg_lock(&ts);
+            }
+            for rts in reactions {
+                remove_reaction(&cfg.bot_token, &channel_id, &rts, "eyes").await;
             }
         }
         "ask" => {
@@ -1436,6 +1528,8 @@ async fn handle_turn_event(params: &Value) {
                 eprintln!(
                     "vicuna-plugin-slack: failed to upload image {filename} to {channel_id}: {e}"
                 );
+                let note = format_image_upload_error(filename, &e);
+                post_message(&cfg.bot_token, &channel_id, &note, None).await;
             }
         }
         "finished" => {
@@ -1443,11 +1537,19 @@ async fn handle_turn_event(params: &Value) {
                 .get("reply")
                 .and_then(Value::as_str)
                 .unwrap_or("(no reply text)");
-            let ts = rt().lock().ok().and_then(|mut r| {
-                let b = r.bridges.get_mut(sid)?;
-                b.turns.remove(&turn_id);
-                b.progress_ts.remove(&turn_id)
-            });
+            let (ts, reactions) = rt()
+                .lock()
+                .ok()
+                .and_then(|mut r| {
+                    let b = r.bridges.get_mut(sid)?;
+                    b.turns.remove(&turn_id);
+                    let mut rx = b.turn_reactions.remove(&turn_id).unwrap_or_default();
+                    if b.turns.is_empty() {
+                        rx.extend(std::mem::take(&mut b.pending_reactions));
+                    }
+                    Some((b.progress_ts.remove(&turn_id), rx))
+                })
+                .unwrap_or((None, Vec::new()));
             let stopped = params.get("stopped").and_then(Value::as_bool) == Some(true);
             let terminal = if stopped { "⏹ Stopped" } else { "✅ Done" };
             let reply = format!("{reply}\n\n{terminal}");
@@ -1467,9 +1569,26 @@ async fn handle_turn_event(params: &Value) {
             for p in it {
                 post_message(&cfg.bot_token, &channel_id, p, None).await;
             }
+            for rts in reactions {
+                remove_reaction(&cfg.bot_token, &channel_id, &rts, "eyes").await;
+            }
         }
         _ => {}
     }
+}
+
+fn take_turn_reactions(sid: &str, turn_id: &str) -> Vec<String> {
+    rt().lock()
+        .ok()
+        .and_then(|mut r| {
+            let b = r.bridges.get_mut(sid)?;
+            let mut rx = b.turn_reactions.remove(turn_id).unwrap_or_default();
+            if b.turns.len() <= 1 {
+                rx.extend(std::mem::take(&mut b.pending_reactions));
+            }
+            Some(rx)
+        })
+        .unwrap_or_default()
 }
 
 fn finish_progress(sid: &str, turn_id: &str) {
@@ -2079,6 +2198,29 @@ async fn handle_paired_message(
         return Ok(());
     }
 
+    // Best-effort 👀 reaction on the user's message so Slack shows immediate
+    // working feedback (Slack Socket Mode has no channel-level typing API).
+    let reacted_ts = if let Some(ts) = event
+        .get("ts")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if add_reaction(&bot_token, channel_id, ts, "eyes").await {
+            if let Ok(mut r) = rt().lock() {
+                r.bridges
+                    .entry(sid.to_string())
+                    .or_default()
+                    .pending_reactions
+                    .push(ts.to_string());
+            }
+            Some(ts.to_string())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let res = host
         .call(
             "deliver_message",
@@ -2094,6 +2236,14 @@ async fn handle_paired_message(
             }
         }
         Err(e) => {
+            if let Some(ts) = reacted_ts {
+                if let Ok(mut r) = rt().lock() {
+                    if let Some(b) = r.bridges.get_mut(sid) {
+                        b.pending_reactions.retain(|t| t != &ts);
+                    }
+                }
+                remove_reaction(&bot_token, channel_id, &ts, "eyes").await;
+            }
             post_message(&bot_token, channel_id, &format!("⚠️ {e}"), None).await;
         }
     }
@@ -2817,7 +2967,9 @@ mod tests {
     async fn three_step_image_upload() {
         #[derive(Default)]
         struct Recorded {
-            step1_query: Option<String>,
+            step1_method_path: Option<String>,
+            step1_content_type: Option<String>,
+            step1_body: Option<String>,
             step1_auth: Option<String>,
             step2_content_type: Option<String>,
             step2_bytes: Option<Vec<u8>>,
@@ -2851,9 +3003,11 @@ mod tests {
                     });
 
                     let (status, resp_body) =
-                        if first.starts_with("GET /files.getUploadURLExternal") {
+                        if first.starts_with("POST /files.getUploadURLExternal") {
                             let mut r = rec.lock().unwrap();
-                            r.step1_query = Some(first.clone());
+                            r.step1_method_path = Some(first.clone());
+                            r.step1_content_type = content_type;
+                            r.step1_body = Some(String::from_utf8_lossy(&body).into_owned());
                             r.step1_auth = auth;
                             (
                                 "200 OK",
@@ -2905,11 +3059,20 @@ mod tests {
         .expect("3-step upload should succeed");
 
         let r = recorded.lock().unwrap();
-        let q = r.step1_query.as_deref().unwrap_or("");
-        assert!(q.contains("filename=chart.png"), "{q}");
-        assert!(q.contains("length=12"), "{q}");
+        let mp = r.step1_method_path.as_deref().unwrap_or("");
+        assert!(mp.starts_with("POST /files.getUploadURLExternal"), "{mp}");
+        assert_eq!(
+            r.step1_content_type.as_deref(),
+            Some("application/x-www-form-urlencoded")
+        );
+        let form = r.step1_body.as_deref().unwrap_or("");
+        assert!(form.contains("filename=chart.png"), "{form}");
+        assert!(form.contains("length=12"), "{form}");
         assert_eq!(r.step1_auth.as_deref(), Some("Bearer xoxb-test-token"));
-        assert_eq!(r.step2_content_type.as_deref(), Some("image/png"));
+        assert_eq!(
+            r.step2_content_type.as_deref(),
+            Some("application/octet-stream")
+        );
         assert_eq!(r.step2_bytes.as_deref(), Some(payload.as_slice()));
         assert_eq!(r.step3_auth.as_deref(), Some("Bearer xoxb-test-token"));
         assert_eq!(
@@ -2919,6 +3082,80 @@ mod tests {
                 "channel_id": "C_CHAN_1",
                 "initial_comment": "Here is the chart"
             }))
+        );
+    }
+
+    #[test]
+    fn image_upload_error_messages() {
+        let missing = format_image_upload_error(
+            "photo.jpg",
+            "slack files.getUploadURLExternal: missing_scope",
+        );
+        assert!(missing.contains("files:write"), "{missing}");
+        assert!(missing.contains("Reinstall to Workspace"), "{missing}");
+
+        let not_in = format_image_upload_error(
+            "photo.jpg",
+            "slack files.completeUploadExternal: not_in_channel",
+        );
+        assert!(not_in.contains("not_in_channel"), "{not_in}");
+
+        let other = format_image_upload_error("photo.jpg", "slack upload_url POST: HTTP 500");
+        assert!(other.contains("photo.jpg"), "{other}");
+        assert!(other.contains("HTTP 500"), "{other}");
+    }
+
+    #[tokio::test]
+    async fn reactions_add_and_remove_best_effort() {
+        let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let seen_srv = seen.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let seen = seen_srv.clone();
+                tokio::spawn(async move {
+                    let (headers, body) = read_http_request(&mut sock).await;
+                    let first = headers.lines().next().unwrap_or("").to_string();
+                    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    seen.lock().unwrap().push((first.clone(), parsed.clone()));
+                    let resp_body = if parsed.get("channel").and_then(Value::as_str)
+                        == Some("C_NO_SCOPE")
+                    {
+                        json!({ "ok": false, "error": "missing_scope" }).to_string()
+                    } else {
+                        json!({ "ok": true }).to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let base = format!("http://{addr}");
+        assert!(add_reaction_at(&base, "xoxb-tok", "D_1", "1700.1", "eyes").await);
+        remove_reaction_at(&base, "xoxb-tok", "D_1", "1700.1", "eyes").await;
+        assert!(!add_reaction_at(&base, "xoxb-tok", "C_NO_SCOPE", "1700.2", "eyes").await);
+
+        let log = seen.lock().unwrap();
+        assert_eq!(log.len(), 3);
+        assert!(log[0].0.starts_with("POST /reactions.add"));
+        assert_eq!(
+            log[0].1,
+            json!({ "channel": "D_1", "timestamp": "1700.1", "name": "eyes" })
+        );
+        assert!(log[1].0.starts_with("POST /reactions.remove"));
+        assert_eq!(
+            log[1].1,
+            json!({ "channel": "D_1", "timestamp": "1700.1", "name": "eyes" })
         );
     }
 }
