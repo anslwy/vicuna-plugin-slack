@@ -4,7 +4,7 @@ Talk to any Vicuna Work session from Slack DMs or private channels over **Socket
 
 ## Install in Vicuna (v0.0.69+)
 
-1. Open **Plugins** in Vicuna and install **Slack** from **Explore** (or enter `anslwy/vicuna-plugin-slack` under **Installed**).
+1. Open **Plugins** in Vicuna and install **Slack** from **Explore** (or enter `vicuna-app/vicuna-plugin-slack` under **Installed**).
 2. Create a Slack app using the manifest below.
 3. Right-click any **Work** session → **Slack**.
 4. Paste your **Bot User OAuth Token** (`xoxb-…`) and click **Save**.
